@@ -191,6 +191,49 @@ def test_run_file_reports_failures(tmp_path, monkeypatch, capsys):
     assert "ошибок: 1" in capsys.readouterr().out
 
 
+def test_run_file_transcribes_subfolders_and_skips_finished_outputs(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "media"
+    out = tmp_path / "out"
+    for relative in ("lesson.mp4", "week1/lesson.mp4", "week2/day1/lesson.mp4", "week2/day1/audio.WAV",
+                     "week2/notes.txt"):
+        media = source / relative
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.write_bytes(b"0")
+    out.mkdir()
+    (out / "lesson.txt").write_text("existing", encoding="utf-8")
+    submitted = []
+
+    def transcribe(transcriber, config, media, target, speakers, rate):
+        submitted.append(media.relative_to(source).as_posix())
+        main.write_atomic(target, submitted[-1])
+        return 60.0
+
+    monkeypatch.setattr(main, "get_api_key", lambda: "k")
+    monkeypatch.setattr(main, "make_transcriber", lambda *a, **k: (object(), object()))
+    monkeypatch.setattr(main, "transcribe_one", transcribe)
+
+    with pytest.raises(typer.Exit) as exc:
+        main.run_file(source, out, "auto", False, None, False, True, dry_run=True)
+    assert exc.value.exit_code == 0
+    printed = capsys.readouterr().out
+    assert "Найдено: 4, к обработке: 3, уже готово: 1" in printed
+    assert "week2/day1/lesson.mp4 → week2/day1/lesson.txt" in printed
+    assert not (out / "week2").exists()
+    assert not submitted
+
+    for expected_pending in (3, 0):
+        with pytest.raises(typer.Exit) as exc:
+            main.run_file(source, out, "auto", False, None, False, True)
+        assert exc.value.exit_code == 0
+        assert f"к обработке: {expected_pending}" in capsys.readouterr().out
+
+    assert submitted == ["week1/lesson.mp4", "week2/day1/audio.WAV", "week2/day1/lesson.mp4"]
+    assert (out / "lesson.txt").read_text(encoding="utf-8") == "existing"
+    assert (out / "week1/lesson.txt").read_text(encoding="utf-8") == "week1/lesson.mp4\n"
+    assert (out / "week2/day1/lesson.txt").read_text(encoding="utf-8") == "week2/day1/lesson.mp4\n"
+    assert (out / "week2/day1/audio.txt").is_file()
+
+
 # ---------- YouTube ----------
 
 class _FakeYDL:

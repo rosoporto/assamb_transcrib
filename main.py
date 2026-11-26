@@ -424,24 +424,36 @@ def _collect_files(path: Path) -> list[Path]:
         console.print(f"[red]Не найдено:[/] {escape(str(path))}")
         raise typer.Exit(2)
     if path.is_dir():
-        return sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED)
+        return sorted(p for p in path.rglob("*") if p.suffix.lower() in SUPPORTED and p.is_file())
     if path.suffix.lower() in SUPPORTED:
         return [path]
     console.print(f"[red]Формат {path.suffix or '?'} не поддерживается.[/]")
     raise typer.Exit(2)
 
 
-def print_plan(files: list[Path], names: dict[Path, str], out_dir: Path,
-               force: bool, speakers: bool, terms: bool) -> None:
+def output_paths(files: list[Path], source_root: Path) -> dict[Path, Path]:
+    by_folder: dict[Path, list[Path]] = {}
+    for media in files:
+        folder = media.parent.relative_to(source_root)
+        by_folder.setdefault(folder, []).append(media)
+    return {
+        media: folder / name
+        for folder, group in by_folder.items()
+        for media, name in output_names(group).items()
+    }
+
+
+def print_plan(targets: dict[Path, Path], source_root: Path, pending: list[Path],
+               speakers: bool, terms: bool) -> None:
     """Показать, что будет сделано, ничего не скачивая и не оплачивая."""
     rate = price_per_hour(speakers, terms)
     console.print("[bold]Проверка без оплаты[/]: ничего не скачивается и не отправляется.")
-    for f in files:
-        target = out_dir / names[f]
-        state = "готово, пропущу" if target.exists() and not force else "будет обработано"
-        console.print(f"  {escape(f.name)} → {escape(names[f])} [{state}]")
-    pending = sum(1 for f in files if force or not (out_dir / names[f]).exists())
-    console.print(f"К обработке: {pending} из {len(files)}. Тариф: ${rate:g}/ч; "
+    pending_set = set(pending)
+    for media, target in targets.items():
+        state = "будет обработано" if media in pending_set else "готово, пропущу"
+        source = media.relative_to(source_root).as_posix()
+        console.print(f"  {escape(source)} → {escape(target.as_posix())} [{state}]")
+    console.print(f"К обработке: {len(pending)} из {len(targets)}. Тариф: ${rate:g}/ч; "
                   "итог зависит от длительности.")
 
 
@@ -456,11 +468,12 @@ def run_file(path: Path, output_dir: Path | None, language: str, speakers: bool,
     if out_dir.exists() and not out_dir.is_dir():
         console.print(f"[red]{escape(str(out_dir))} — это файл, а нужен каталог для результатов.[/]")
         raise typer.Exit(2)
-    names = output_names(files)
-    pending = [f for f in files if force or not (out_dir / names[f]).exists()]
+    source_root = path if path.is_dir() else path.parent
+    targets = output_paths(files, source_root)
+    pending = [f for f in files if force or not (out_dir / targets[f]).is_file()]
     console.print(f"Найдено: {len(files)}, к обработке: {len(pending)}, уже готово: {len(files) - len(pending)}.")
     if dry_run:
-        print_plan(files, names, out_dir, force, speakers, bool(terms))
+        print_plan(targets, source_root, pending, speakers, bool(terms))
         raise typer.Exit(0)
     if not pending:
         console.print("Для повторной обработки используйте --force.")
@@ -484,22 +497,26 @@ def run_file(path: Path, output_dir: Path | None, language: str, speakers: bool,
     failures = 0
     total_seconds = 0.0
     for i, media in enumerate(pending, 1):
-        out_path = out_dir / names[media]
-        console.print(f"\n[bold][{i}/{len(pending)}][/] {escape(media.name)}")
+        out_path = out_dir / targets[media]
+        source = media.relative_to(source_root).as_posix()
+        console.print(f"\n[bold][{i}/{len(pending)}][/] {escape(source)}")
         try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.is_dir():
+                raise IsADirectoryError(f"{out_path} — каталог, а нужен файл для транскрипта")
             seconds = transcribe_one(transcriber, config, media, out_path, speakers, rate)
             total_seconds += seconds
             console.print(f"[green]Готово:[/] {escape(str(out_path))}\n"
                           f"  Потрачено: {fmt_cost(seconds, speakers, terms)}")
         except KeyboardInterrupt:
-            log(f"STOPPED\tfile={media.name}")
+            log(f"STOPPED\tfile={source}")
             console.print("\n[yellow]Остановлено. Готовые тексты сохранены.[/]")
             raise typer.Exit(130)
         except typer.Exit:
             raise
         except Exception as exc:
             failures += 1
-            log(f"ERROR\tfile={media.name}\terror={scrub(exc)}")
+            log(f"ERROR\tfile={source}\terror={scrub(exc)}")
             console.print(f"[red]Ошибка:[/] {err(exc)}")
 
     console.print(f"\nЗавершено. Успешно: {len(pending) - failures}, ошибок: {failures}.")
@@ -627,7 +644,7 @@ DryRunOpt = typer.Option(False, "--dry-run", help="Показать план и 
 
 @app.command()
 def run(
-    source: str = typer.Argument(..., help="Ссылка на видео или путь к файлу/папке"),
+    source: str = typer.Argument(..., help="Ссылка на видео, файл или папка с подпапками"),
     output_dir: Path | None = OutputOpt,
     language: str = LanguageOpt,
     speakers: bool = SpeakersOpt,
@@ -659,7 +676,7 @@ def file(
     yes: bool = YesOpt,
     dry_run: bool = DryRunOpt,
 ) -> None:
-    """Транскрибировать файл или все поддерживаемые файлы папки."""
+    """Транскрибировать файл или все поддерживаемые файлы папки и её подпапок."""
     terms = resolve_terms(terms, no_terms, with_terms)
     run_file(path, output_dir, language, speakers, terms, force, yes, dry_run)
 

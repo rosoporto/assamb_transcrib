@@ -1,14 +1,18 @@
 """Тесты платного тракта, команд и скачивания — без сети (всё на подменах)."""
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace as N
 from typing import ClassVar
 
 import httpx
 import pytest
 import typer
+from typer.testing import CliRunner
 
 import main
+from transcrib_state import STATE_FILE, StateChanged
 
 
 # ---------- загрузка ----------
@@ -119,12 +123,20 @@ def _fake_transcriber(transcript):
     return N(submit=lambda url, config=None: transcript)
 
 
+def _run_transcript(out, transcript):
+    store = main.StateStore(out.parent)
+    entry = main.Entry("file:sample", out.name, "new", None, False, 0, 0)
+    with store.write() as db:
+        store.add(db, entry)
+    return main.transcribe_one(_fake_transcriber(transcript), None, store, entry, out, "a.mp3",
+                               lambda: main.upload_with_retries(out.with_suffix(".mp3")), False, 0.21, resume=False)
+
+
 def test_transcribe_one_writes_text(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "upload_with_retries", lambda media: "https://cdn/upload/3")
     monkeypatch.setattr(main, "log", lambda m: None)
     out = tmp_path / "a.txt"
-    seconds = main.transcribe_one(_fake_transcriber(_fake_transcript()), None,
-                                  tmp_path / "a.mp3", out, False, 0.21)
+    seconds = _run_transcript(out, _fake_transcript())
     assert seconds == 120.0
     assert out.read_text(encoding="utf-8") == "[00:00:00] Привет мир.\n"
 
@@ -134,8 +146,7 @@ def test_transcribe_one_reports_api_error(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "log", lambda m: None)
     transcript = _fake_transcript(status=N(value="error"), error="bad audio")
     with pytest.raises(RuntimeError, match="bad audio"):
-        main.transcribe_one(_fake_transcriber(transcript), None, tmp_path / "a.mp3",
-                            tmp_path / "a.txt", False, 0.21)
+        _run_transcript(tmp_path / "a.txt", transcript)
 
 
 def test_transcribe_one_reports_empty_transcript(tmp_path, monkeypatch):
@@ -143,18 +154,19 @@ def test_transcribe_one_reports_empty_transcript(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "log", lambda m: None)
     transcript = _fake_transcript(words=[], utterances=[], text="")
     with pytest.raises(RuntimeError, match="пустую"):
-        main.transcribe_one(_fake_transcriber(transcript), None, tmp_path / "a.mp3",
-                            tmp_path / "a.txt", False, 0.21)
+        _run_transcript(tmp_path / "a.txt", transcript)
 
 
 def test_transcribe_one_write_failure_mentions_id(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "upload_with_retries", lambda media: "url")
     monkeypatch.setattr(main, "log", lambda m: None)
-    blocked = tmp_path / "blocked.txt"
-    blocked.mkdir()  # на месте файла — каталог, замена не пройдёт
+    def blocked(*args):
+        raise OSError("диск переполнен")
+
+    monkeypatch.setattr(main, "write_atomic", blocked)
     with pytest.raises(RuntimeError, match="t_1"):
-        main.transcribe_one(_fake_transcriber(_fake_transcript()), None, tmp_path / "a.mp3",
-                            blocked, False, 0.21)
+        _run_transcript(tmp_path / "a.txt", _fake_transcript())
+    assert main.StateStore(tmp_path).read()["file:sample"].status == "submitted"
 
 
 # ---------- команда file ----------
@@ -203,14 +215,13 @@ def test_run_file_transcribes_subfolders_and_skips_finished_outputs(tmp_path, mo
     (out / "lesson.txt").write_text("existing", encoding="utf-8")
     submitted = []
 
-    def transcribe(transcriber, config, media, target, speakers, rate):
-        submitted.append(media.relative_to(source).as_posix())
-        main.write_atomic(target, submitted[-1])
-        return 60.0
+    def submit(text, config=None):
+        submitted.append(text)
+        return _fake_transcript(id=f"t_{len(submitted)}", words=[], text=text)
 
     monkeypatch.setattr(main, "get_api_key", lambda: "k")
-    monkeypatch.setattr(main, "make_transcriber", lambda *a, **k: (object(), object()))
-    monkeypatch.setattr(main, "transcribe_one", transcribe)
+    monkeypatch.setattr(main, "make_transcriber", lambda *a, **k: (N(submit=submit), None))
+    monkeypatch.setattr(main, "upload_with_retries", lambda media: media.relative_to(source).as_posix())
 
     with pytest.raises(typer.Exit) as exc:
         main.run_file(source, out, "auto", False, None, False, True, dry_run=True)
@@ -234,11 +245,198 @@ def test_run_file_transcribes_subfolders_and_skips_finished_outputs(tmp_path, mo
     assert (out / "week2/day1/audio.txt").is_file()
 
 
+def _use_assemblyai(monkeypatch, submit, resume=None):
+    import assemblyai
+
+    monkeypatch.setattr(main, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(main, "make_transcriber", lambda *a, **k: (N(submit=submit), None))
+    monkeypatch.setattr(main, "upload_with_retries", lambda media: media.name)
+    if resume:
+        monkeypatch.setattr(assemblyai, "Transcript", resume)
+
+
+def test_finished_transcript_stays_attached_when_another_extension_appears(tmp_path, monkeypatch):
+    source, out = tmp_path / "media", tmp_path / "out"
+    source.mkdir()
+    (source / "rec.mp4").touch()
+    submitted = []
+
+    def submit(media, config):
+        submitted.append(media)
+        return _fake_transcript(id=f"t_{len(submitted)}", words=[], text=media)
+
+    _use_assemblyai(monkeypatch, submit)
+    runner = CliRunner()
+    args = ["file", str(source), "-o", str(out), "--yes"]
+    assert runner.invoke(main.app, args).exit_code == 0
+    (source / "rec.mp3").touch()
+    check = runner.invoke(main.app, [*args, "--dry-run"])
+    assert check.exit_code == 0
+    assert "rec.mp4 → rec.txt [готово, пропущу]" in check.stdout
+    assert runner.invoke(main.app, args).exit_code == 0
+    assert submitted == ["rec.mp4", "rec.mp3"]
+    assert (out / "rec.txt").read_text(encoding="utf-8") == "rec.mp4\n"
+    assert (out / "rec_mp3.txt").read_text(encoding="utf-8") == "rec.mp3\n"
+
+
+def test_ambiguous_legacy_output_blocks_only_its_sources(tmp_path, monkeypatch):
+    source, out = tmp_path / "media", tmp_path / "out"
+    source.mkdir()
+    out.mkdir()
+    for name in ("rec.mp3", "rec.mp4", "other.wav"):
+        (source / name).touch()
+    (out / "rec.txt").write_text("legacy", encoding="utf-8")
+    calls = []
+
+    def submit(media, config):
+        calls.append(media)
+        return _fake_transcript(id=f"t_{len(calls)}")
+
+    _use_assemblyai(monkeypatch, submit)
+    runner = CliRunner()
+    args = ["run", str(source), "-o", str(out), "--yes"]
+    dry_run = runner.invoke(main.app, [*args, "--dry-run"])
+    assert dry_run.exit_code == 1
+    assert dry_run.stdout.count("[требуется решение]") == 2
+    assert not (out / STATE_FILE).exists()
+    assert runner.invoke(main.app, args).exit_code == 1
+    assert calls == ["other.wav"]
+    assert (out / "rec.txt").read_text(encoding="utf-8") == "legacy"
+    one = runner.invoke(main.app, ["file", str(source / "rec.mp3"), "-o", str(out), "--force"])
+    assert one.exit_code == 1
+    assert calls == ["other.wav"]
+
+    (out / "rec.txt").rename(out / "rec_mp4.txt")
+    assert runner.invoke(main.app, args).exit_code == 0
+    assert calls == ["other.wav", "rec.mp3"]
+    assert (out / "rec_mp4.txt").read_text(encoding="utf-8") == "legacy"
+
+
+@pytest.mark.parametrize("failure, exit_code", [("interrupt", 130), ("write", 1)])
+def test_resume_by_id_after_interruption_or_write_failure(tmp_path, monkeypatch, failure, exit_code):
+    source, out = tmp_path / "rec.mp3", tmp_path / "out"
+    source.touch()
+    transcript = _fake_transcript(words=[N(text="Привет", start=0, end=400, speaker="A")])
+    calls, resumed = [], []
+
+    def submit(media, config):
+        calls.append(media)
+        return transcript
+
+    def resume(transcript_id):
+        resumed.append(transcript_id)
+        return _fake_transcript(words=transcript.words)
+
+    def interrupt(**kwargs):
+        raise KeyboardInterrupt
+
+    def write_failure(*args):
+        raise OSError("диск переполнен")
+
+    _use_assemblyai(monkeypatch, submit, resume)
+    runner = CliRunner()
+    args = ["file", str(source), "-o", str(out)]
+    with monkeypatch.context() as faults:
+        if failure == "interrupt":
+            faults.setattr(transcript, "wait_for_completion", interrupt)
+        else:
+            faults.setattr(main, "write_atomic", write_failure)
+        assert runner.invoke(main.app, [*args, "--speakers"]).exit_code == exit_code
+    check = runner.invoke(main.app, [*args, "--dry-run", "--force"])
+    assert check.exit_code == 0
+    assert "восстановление по ID" in check.stdout
+    recovery = runner.invoke(main.app, [*args, "--force"])
+    assert recovery.exit_code == 0
+    assert "Оценка прежнего задания" in recovery.stdout
+    assert resumed == ["t_1"] and calls == ["rec.mp3"]
+    assert "Спикер A" in (out / "rec.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_unknown_submit_requires_explicit_recovery(tmp_path, monkeypatch, retry):
+    source, out = tmp_path / "rec.mp3", tmp_path / "out"
+    source.touch()
+    calls, resumed = [], []
+
+    def submit(media, config):
+        calls.append(media)
+        if len(calls) == 1:
+            raise TimeoutError("ответ потерян")
+        return _fake_transcript(id="t_2")
+
+    def resume(transcript_id):
+        resumed.append(transcript_id)
+        return _fake_transcript()
+
+    _use_assemblyai(monkeypatch, submit, resume)
+    runner = CliRunner()
+    args = [str(source), "-o", str(out)]
+    assert runner.invoke(main.app, ["file", *args]).exit_code == 1
+    blocked = runner.invoke(main.app, ["file", *args, "--force"])
+    assert blocked.exit_code == 1
+    assert "исход отправки неизвестен" in blocked.stdout
+    assert calls == ["rec.mp3"]
+    action = ["--retry-uncertain"] if retry else ["--job-id", "t_1"]
+    assert runner.invoke(main.app, ["recover", *args, *action]).exit_code == 0
+    assert runner.invoke(main.app, ["file", *args]).exit_code == 0
+    assert calls == ["rec.mp3"] * (2 if retry else 1)
+    assert resumed == ([] if retry else ["t_1"])
+
+
+def test_only_one_competing_run_can_submit(tmp_path):
+    store = main.StateStore(tmp_path)
+    entry = main.Entry("file:sample", "a.txt", "new", None, False, 0, 0)
+    with store.write() as db:
+        store.add(db, entry)
+    start = Barrier(2)
+
+    def claim():
+        start.wait(timeout=5)
+        try:
+            return store.begin_submit(entry, False, 0.21)
+        except StateChanged:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(claim), pool.submit(claim)
+        assert {first.result(), second.result()} == {1, None}
+    assert store.read()[entry.source].status == "submitting"
+
+
+def test_resuming_saved_job_uses_only_get_with_real_sdk(tmp_path, monkeypatch):
+    import assemblyai
+
+    source = tmp_path / "rec.mp3"
+    source.touch()
+    store = main.StateStore(tmp_path)
+    entry = main.Entry(main.local_key(source), "rec.txt", "new", None, False, 0, 0)
+    with store.write() as db:
+        store.add(db, entry)
+    revision = store.begin_submit(entry, False, 0.21)
+    store.save_job(entry.source, revision, "t_1")
+    requests = []
+
+    def reply(request):
+        requests.append((request.method, request.url.path))
+        return httpx.Response(200, json={"id": "t_1", "status": "completed", "text": "Результат",
+                                         "audio_duration": 60, "audio_url": "https://example.com/audio"})
+
+    with httpx.Client(base_url="https://example.com", transport=httpx.MockTransport(reply)) as client:
+        monkeypatch.setattr(assemblyai.Client, "http_client", property(lambda self: client))
+        monkeypatch.setattr(main, "get_api_key", lambda: "test-key")
+        monkeypatch.setattr(main, "upload_with_retries", lambda *a: pytest.fail("повторная загрузка"))
+        args = ["file", str(source), "-o", str(tmp_path)]
+        result = CliRunner().invoke(main.app, args)
+    assert result.exit_code == 0, result.stdout
+    assert requests == [("GET", "/v2/transcript/t_1")]
+    assert (tmp_path / "rec.txt").read_text(encoding="utf-8") == "Результат\n"
+
+
 # ---------- YouTube ----------
 
 class _FakeYDL:
-    info: ClassVar[dict] = {"title": "Ролик [тест]", "duration": 785, "is_live": False,
-                            "webpage_url": "https://www.youtube.com/watch?v=x"}
+    info: ClassVar[dict] = {"id": "abcdefghijk", "title": "Ролик [тест]", "duration": 785, "is_live": False,
+                            "webpage_url": "https://www.youtube.com/watch?v=abcdefghijk"}
     downloaded: ClassVar[list] = []
 
     def __init__(self, params=None):
@@ -288,6 +486,37 @@ def test_run_youtube_download_error_is_friendly(tmp_path, monkeypatch, capsys):
     assert exc.value.exit_code == 1
     assert "Не удалось скачать звук" in printed
     assert "ERROR" in (tmp_path / "out" / "transcription.log").read_text(encoding="utf-8")
+
+
+def test_youtube_resume_uses_video_id_without_redownloading(tmp_path, monkeypatch):
+    _install_fake_ytdlp(monkeypatch)
+    calls, resumed = [], []
+
+    def submit(media, config):
+        calls.append(media)
+        transcript = _fake_transcript()
+
+        def interrupt(**kwargs):
+            raise KeyboardInterrupt
+
+        transcript.wait_for_completion = interrupt
+        return transcript
+
+    def resume(transcript_id):
+        resumed.append(transcript_id)
+        return _fake_transcript()
+
+    _use_assemblyai(monkeypatch, submit, resume)
+    monkeypatch.setattr(main, "download_audio", lambda *args: tmp_path / "audio.m4a")
+    runner = CliRunner()
+    out = ["-o", str(tmp_path / "out")]
+    assert runner.invoke(main.app, ["youtube", "https://youtu.be/abcdefghijk", *out]).exit_code == 130
+    monkeypatch.setattr(main, "download_audio", lambda *args: pytest.fail("повторное скачивание"))
+    monkeypatch.setattr(main, "youtube_info", lambda *args: pytest.fail("повторный запрос к YouTube"))
+    result = runner.invoke(main.app, ["youtube", "https://www.youtube.com/shorts/abcdefghijk", *out])
+    assert result.exit_code == 0
+    assert calls == ["audio.m4a"] and resumed == ["t_1"]
+    assert len(list((tmp_path / "out").glob("*.txt"))) == 1
 
 
 def test_download_audio_ignores_part_files(tmp_path, monkeypatch):

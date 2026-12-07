@@ -2,25 +2,32 @@
 """CLI-транскрибатор на AssemblyAI (Typer + Rich).
 
 Один вход: `transcrib <ссылка|путь>` — ссылка уходит на YouTube, путь читается с диска.
-Явные команды тоже остались: run, file, youtube, key.
+Явные команды: run, file, youtube, recover, key.
 """
 from __future__ import annotations
 
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import typer
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
+from transcrib_state import Entry, StateStore
 
 BASE = Path(__file__).resolve().parent
 OUT_DIR_NAME = "ГОТОВЫЕ_ТЕКСТЫ"
@@ -54,7 +61,7 @@ UPLOAD_ATTEMPTS = 3
 POLL_ATTEMPTS = 5
 PAUSE_MS = 1800  # пауза между словами, после которой начинается новый абзац
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
-_COMMANDS = {"run", "file", "youtube", "key"}
+_COMMANDS = {"run", "file", "youtube", "recover", "key"}
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
                  *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -384,33 +391,60 @@ def output_names(files: list[Path]) -> dict[Path, str]:
     return names
 
 
-def transcribe_one(transcriber: Any, config: Any, media: Path, out_path: Path,
-                   speakers: bool, rate: float) -> float:
-    """Загрузка → задание → ожидание → запись .txt. Возвращает секунды аудио."""
+def transcribe_one(transcriber: Any, config: Any, store: StateStore, entry: Entry, out_path: Path,
+                   name: str, upload: Callable[[], str], speakers: bool, rate: float,
+                   *, resume: bool) -> float:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists() and not out_path.is_file():
+        raise OSError(f"{out_path} — ожидается файл для транскрипта")
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), TimeElapsedColumn(),
                   console=console, transient=True) as progress:
-        task = progress.add_task("Загружаю файл…", total=None)
-        audio_url = upload_with_retries(media)
-        progress.update(task, description="Создаю задание…")
-        transcript = transcriber.submit(audio_url, config=config)
-        log(f"SUBMITTED\tfile={media.name}\tid={transcript.id}")
-        progress.update(task, description=f"Распознаю (задание {transcript.id})…")
-        transcript = wait_with_retries(transcript, media.name)
+        if resume:
+            import assemblyai as aai
+
+            transcript = aai.Transcript(transcript_id=entry.job_id)
+            progress.add_task(f"Продолжаю задание {entry.job_id}…", total=None)
+        else:
+            task = progress.add_task("Загружаю файл…", total=None)
+            audio_url = upload()
+            revision = store.begin_submit(entry, speakers, rate)
+            progress.update(task, description="Создаю задание…")
+            try:
+                transcript = transcriber.submit(audio_url, config=config)
+            except Exception as exc:
+                raise RuntimeError(f"Исход отправки неизвестен. Проверьте AssemblyAI и используйте recover. "
+                                   f"{scrub(exc)}") from exc
+            if not transcript.id:
+                raise RuntimeError("Сервис не вернул ID задания. Проверьте AssemblyAI и используйте recover.")
+            try:
+                store.save_job(entry.source, revision, transcript.id)
+            except Exception as exc:
+                raise RuntimeError(f"Не удалось сохранить ID задания {transcript.id}. Используйте recover.") from exc
+            entry = replace(entry, status="submitted", job_id=transcript.id, speakers=speakers,
+                            rate=rate, revision=revision)
+            log(f"SUBMITTED\tfile={name}\tid={transcript.id}")
+            progress.update(task, description=f"Распознаю (задание {transcript.id})…")
+        transcript = wait_with_retries(transcript, name)
 
     status = str(getattr(transcript.status, "value", transcript.status)).lower()
     if status == "error":
+        with store.finish(entry, "failed"):
+            pass
         raise RuntimeError(getattr(transcript, "error", None) or "Неизвестная ошибка AssemblyAI")
-    text = format_transcript(transcript, speakers)
+    text = format_transcript(transcript, entry.speakers)
     if not text:
+        with store.finish(entry, "failed"):
+            pass
         raise RuntimeError("AssemblyAI вернул пустую транскрибацию")
     seconds = float(getattr(transcript, "audio_duration", None) or 0)
     try:
-        write_atomic(out_path, text)
+        with store.finish(entry, "done"):
+            write_atomic(out_path, text)
     except OSError as exc:
-        log(f"WRITE_ERROR\tfile={media.name}\tid={transcript.id}\terror={scrub(exc)}")
+        log(f"WRITE_ERROR\tfile={name}\tid={transcript.id}\terror={scrub(exc)}")
         raise RuntimeError(f"не удалось записать {out_path.name}: {exc}. "
-                           f"Текст оплачен, id задания {transcript.id}") from exc
-    log(f"OK\tfile={media.name}\tseconds={seconds:.0f}\tcost_est=${seconds / 3600 * rate:.4f}"
+                           f"Повторите команду для восстановления задания {transcript.id}") from exc
+    log(f"OK\tfile={name}\tseconds={seconds:.0f}\tcost_est=${seconds / 3600 * entry.rate:.4f}"
         f"\toutput={out_path.name}\tid={transcript.id}"
         f"\tlanguage={getattr(transcript, 'language_code', None) or 'unknown'}"
         f"\tmodel={getattr(transcript, 'speech_model_used', None) or 'unknown'}")
@@ -425,7 +459,7 @@ def _collect_files(path: Path) -> list[Path]:
         raise typer.Exit(2)
     if path.is_dir():
         return sorted(p for p in path.rglob("*") if p.suffix.lower() in SUPPORTED and p.is_file())
-    if path.suffix.lower() in SUPPORTED:
+    if path.is_file() and path.suffix.lower() in SUPPORTED:
         return [path]
     console.print(f"[red]Формат {path.suffix or '?'} не поддерживается.[/]")
     raise typer.Exit(2)
@@ -443,18 +477,120 @@ def output_paths(files: list[Path], source_root: Path) -> dict[Path, Path]:
     }
 
 
-def print_plan(targets: dict[Path, Path], source_root: Path, pending: list[Path],
-               speakers: bool, terms: bool) -> None:
-    """Показать, что будет сделано, ничего не скачивая и не оплачивая."""
-    rate = price_per_hour(speakers, terms)
+@dataclass(frozen=True)
+class Source:
+    key: str
+    label: str
+    preferred: Path
+    legacy: tuple[Path, ...]
+    media: Path | None = None
+
+
+@dataclass(frozen=True)
+class Work:
+    source: Source
+    entry: Entry | None
+    action: str
+    message: str = ""
+
+
+def local_key(path: Path) -> str:
+    return f"file:{os.path.normcase(str(path.resolve()))}"
+
+
+def local_sources(files: list[Path], source_root: Path) -> list[Source]:
+    return [Source(local_key(media), media.relative_to(source_root).as_posix(), target,
+                   (target, target.with_name(f"{media.stem}.txt"),
+                    target.with_name(f"{media.stem}_{media.suffix[1:].lower()}.txt")), media)
+            for media, target in output_paths(files, source_root).items()]
+
+
+def work_for(source: Source, entry: Entry, out_dir: Path, force: bool) -> Work:
+    target = out_dir / entry.target
+    if entry.status == "submitting":
+        message = "исход отправки неизвестен. Проверьте задания в AssemblyAI и используйте recover"
+        return Work(source, entry, "blocked", message)
+    if entry.status == "submitted" or (entry.status == "done" and not target.is_file() and entry.job_id and not force):
+        return Work(source, entry, "resume")
+    if entry.status == "failed" and not force:
+        return Work(source, entry, "blocked", f"задание {entry.job_id} завершилось ошибкой. Для новой попытки --force")
+    if entry.status == "done" and target.is_file() and not force:
+        return Work(source, entry, "skip")
+    return Work(source, entry, "new")
+
+
+def plan_work(sources: list[Source], candidates: list[Source], out_dir: Path,
+              entries: dict[str, Entry], force: bool) -> list[Work]:
+    claimed = {entry.target.casefold() for entry in entries.values()}
+    occupied = claimed | {parent.as_posix().casefold() for source in candidates for parent in source.preferred.parents}
+    owners: dict[str, set[str]] = {}
+    legacy: dict[str, dict[str, Path]] = {}
+    for source in candidates:
+        for path in source.legacy:
+            name = path.as_posix().casefold()
+            if name not in claimed and (out_dir / path).is_file():
+                owners.setdefault(name, set()).add(source.key)
+                legacy.setdefault(source.key, {})[name] = path
+                occupied.add(name)
+
+    work: list[Work] = []
+    seen = set()
+    for source in sources:
+        if source.key in seen:
+            continue
+        seen.add(source.key)
+        entry = entries.get(source.key)
+        if entry is None:
+            matches = legacy.get(source.key, {})
+            if len(matches) > 1 or any(len(owners[name]) > 1 for name in matches):
+                paths = ", ".join(path.as_posix() for path in matches.values())
+                message = f"старый текст нельзя однозначно сопоставить ({paths}). См. раздел восстановления в README"
+                work.append(Work(source, None, "blocked", message))
+                continue
+            target = next(iter(matches.values()), source.preferred)
+            status = "done" if matches else "new"
+            if not matches:
+                index = 2
+                while target.as_posix().casefold() in occupied or (out_dir / target).exists():
+                    target = source.preferred.with_name(f"{source.preferred.stem}_{index}.txt")
+                    index += 1
+            occupied.add(target.as_posix().casefold())
+            entry = Entry(source.key, target.as_posix(), status, None, False, 0, 0)
+        work.append(work_for(source, entry, out_dir, force))
+    return work
+
+
+def prepare_work(sources: list[Source], candidates: list[Source], store: StateStore, out_dir: Path,
+                 force: bool, dry_run: bool) -> list[Work]:
+    try:
+        if out_dir.exists() and not out_dir.is_dir():
+            console.print(f"[red]{escape(str(out_dir))} — это файл, а нужен каталог для результатов.[/]")
+            raise typer.Exit(2)
+        if dry_run:
+            return plan_work(sources, candidates, out_dir, store.read(), force)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with store.write() as db:
+            entries = store.entries(db)
+            work = plan_work(sources, candidates, out_dir, entries, force)
+            for item in work:
+                if item.entry and item.source.key not in entries:
+                    store.add(db, item.entry)
+        return work
+    except (OSError, sqlite3.Error) as exc:
+        console.print(f"[red]Не удалось открыть состояние результатов в {escape(str(out_dir))}:[/] {err(exc)}")
+        raise typer.Exit(1) from exc
+
+
+def print_plan(work: list[Work], rate: float) -> None:
     console.print("[bold]Проверка без оплаты[/]: ничего не скачивается и не отправляется.")
-    pending_set = set(pending)
-    for media, target in targets.items():
-        state = "будет обработано" if media in pending_set else "готово, пропущу"
-        source = media.relative_to(source_root).as_posix()
-        console.print(f"  {escape(source)} → {escape(target.as_posix())} [{state}]")
-    console.print(f"К обработке: {len(pending)} из {len(targets)}. Тариф: ${rate:g}/ч; "
-                  "итог зависит от длительности.")
+    for item in work:
+        target = f" → {escape(item.entry.target)}" if item.entry else ""
+        state = {"new": "будет обработано", "skip": "готово, пропущу",
+                 "resume": "восстановление по ID", "blocked": "требуется решение"}[item.action]
+        detail = f": {escape(item.message)}" if item.message else ""
+        console.print(f"  {escape(item.source.label)}{target} [{state}]{detail}")
+    count = sum(item.action == "new" for item in work)
+    console.print(f"Новых заданий: {count}. Тариф: ${rate:g}/ч; итог зависит от длительности.")
 
 
 def run_file(path: Path, output_dir: Path | None, language: str, speakers: bool,
@@ -465,49 +601,59 @@ def run_file(path: Path, output_dir: Path | None, language: str, speakers: bool,
         raise typer.Exit(0)
 
     out_dir = resolve_out(output_dir)
-    if out_dir.exists() and not out_dir.is_dir():
-        console.print(f"[red]{escape(str(out_dir))} — это файл, а нужен каталог для результатов.[/]")
-        raise typer.Exit(2)
     source_root = path if path.is_dir() else path.parent
-    targets = output_paths(files, source_root)
-    pending = [f for f in files if force or not (out_dir / targets[f]).is_file()]
-    console.print(f"Найдено: {len(files)}, к обработке: {len(pending)}, уже готово: {len(files) - len(pending)}.")
+    sources = local_sources(files, source_root)
+    candidates = sources
+    if not path.is_dir():
+        siblings = sorted(p for p in source_root.iterdir() if p.suffix.lower() in SUPPORTED and p.is_file())
+        candidates = local_sources(siblings, source_root)
+        sources = [source for source in candidates if source.media == path]
+    store = StateStore(out_dir)
+    work = prepare_work(sources, candidates, store, out_dir, force, dry_run)
+    pending = [item for item in work if item.action in {"new", "resume"}]
+    blocked = [item for item in work if item.action == "blocked"]
+    ready = sum(item.action == "skip" for item in work)
+    restored = sum(item.action == "resume" for item in work)
+    console.print(f"Найдено: {len(work)}, к обработке: {len(pending)}, уже готово: {ready}. "
+                  f"К восстановлению: {restored}, требуется решение: {len(blocked)}.")
+    rate = price_per_hour(speakers, bool(terms))
     if dry_run:
-        print_plan(targets, source_root, pending, speakers, bool(terms))
-        raise typer.Exit(0)
+        print_plan(work, rate)
+        raise typer.Exit(int(bool(blocked)))
+    for item in blocked:
+        console.print(f"[yellow]{escape(item.source.label)}:[/] {escape(item.message)}")
     if not pending:
-        console.print("Для повторной обработки используйте --force.")
-        raise typer.Exit(0)
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        console.print(f"[red]Не удалось создать папку результатов {escape(str(out_dir))}:[/] {err(exc)}")
-        raise typer.Exit(2) from exc
+        if ready:
+            console.print("Для повторной обработки используйте --force.")
+        raise typer.Exit(int(bool(blocked)))
     use_log_dir(out_dir)
     key = get_api_key()
-    if len(pending) > 1 and not yes:
-        console.print(f"Платно: {len(pending)} файлов, тариф ${price_base():g}/ч"
+    new_count = len(pending) - restored
+    if len(work) > 1 and new_count and not yes:
+        console.print(f"Новых платных заданий: {new_count}, тариф ${price_base():g}/ч"
                       + (f" (+ спикеры ${PRICE_SPEAKERS_PER_HOUR:g}/ч)" if speakers else "")
                       + (f" (+ термины ${PRICE_TERMS_PER_HOUR:g}/ч)" if terms else "") + ".")
         if not typer.confirm("Продолжить?", default=True):
-            raise typer.Exit(0)
+            raise typer.Exit(int(bool(blocked)))
 
     transcriber, config = make_transcriber(key, speakers, language, terms)
-    rate = price_per_hour(speakers, terms)
     failures = 0
     total_seconds = 0.0
-    for i, media in enumerate(pending, 1):
-        out_path = out_dir / targets[media]
-        source = media.relative_to(source_root).as_posix()
+    recovered = 0
+    for i, item in enumerate(pending, 1):
+        entry, media = item.entry, item.source.media
+        assert entry is not None and media is not None
+        source, out_path = item.source.label, out_dir / entry.target
         console.print(f"\n[bold][{i}/{len(pending)}][/] {escape(source)}")
         try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            if out_path.is_dir():
-                raise IsADirectoryError(f"{out_path} — каталог, а нужен файл для транскрипта")
-            seconds = transcribe_one(transcriber, config, media, out_path, speakers, rate)
-            total_seconds += seconds
-            console.print(f"[green]Готово:[/] {escape(str(out_path))}\n"
-                          f"  Потрачено: {fmt_cost(seconds, speakers, terms)}")
+            resume = item.action == "resume"
+            seconds = transcribe_one(transcriber, config, store, entry, out_path, source,
+                                     partial(upload_with_retries, media), speakers, rate, resume=resume)
+            print_result(out_path, seconds, entry, resume, speakers, terms)
+            if resume:
+                recovered += 1
+            else:
+                total_seconds += seconds
         except KeyboardInterrupt:
             log(f"STOPPED\tfile={source}")
             console.print("\n[yellow]Остановлено. Готовые тексты сохранены.[/]")
@@ -520,8 +666,17 @@ def run_file(path: Path, output_dir: Path | None, language: str, speakers: bool,
             console.print(f"[red]Ошибка:[/] {err(exc)}")
 
     console.print(f"\nЗавершено. Успешно: {len(pending) - failures}, ошибок: {failures}.")
-    console.print(f"Итого потрачено: {fmt_cost(total_seconds, speakers, terms)}")
-    raise typer.Exit(1 if failures else 0)
+    console.print(f"Новые завершённые задания: {fmt_cost(total_seconds, speakers, terms)}. Восстановлено: {recovered}.")
+    raise typer.Exit(int(bool(failures or blocked)))
+
+
+def print_result(out_path: Path, seconds: float, entry: Entry, resume: bool, speakers: bool, terms: str | None) -> None:
+    console.print(f"[green]Готово:[/] {escape(str(out_path))}")
+    if resume:
+        console.print(f"  Восстановлено задание {entry.job_id}. "
+                      f"Оценка прежнего задания: ${seconds / 3600 * entry.rate:.4f}.")
+    else:
+        console.print(f"  Оценка нового задания: {fmt_cost(seconds, speakers, terms)}")
 
 
 def download_audio(url: str, opts: dict[str, Any], tmp: Path) -> Path:
@@ -548,11 +703,8 @@ class _QuietLogger:
     def error(self, msg: str) -> None: ...
 
 
-def run_youtube(url: str, output_dir: Path | None, language: str, speakers: bool,
-                terms: str | None, force: bool, yes: bool, dry_run: bool = False) -> None:
-    import yt_dlp
-
-    opts: dict[str, Any] = {
+def youtube_options() -> dict[str, Any]:
+    return {
         # Лучший аудиопоток (opus ~130 кбит/с). Раньше брали 139/abr<=64 (~49 кбит/с): на проверочном
         # ролике это давало «ChatterJPT» вместо «ChatGPT» независимо от терминов. Размер файла не влияет на цену.
         "format": "bestaudio/best",
@@ -561,6 +713,11 @@ def run_youtube(url: str, output_dir: Path | None, language: str, speakers: bool
         "logger": _QuietLogger(),
         "js_runtimes": {n: {} for n in ("deno", "node") if shutil.which(n)},
     }
+
+
+def youtube_info(url: str, opts: dict[str, Any]) -> dict[str, Any]:
+    import yt_dlp
+
     with console.status("Получаю информацию о видео…"):
         try:
             with yt_dlp.YoutubeDL({**opts, "skip_download": True}) as ydl:
@@ -570,63 +727,105 @@ def run_youtube(url: str, output_dir: Path | None, language: str, speakers: bool
             console.print(f"[red]Не удалось прочитать видео:[/] {err(exc)}")
             console.print("  Проверьте ссылку и доступность ролика (приватные и платные не подойдут).")
             raise typer.Exit(1) from exc
+    if not info or not re.fullmatch(r"[A-Za-z0-9_-]+", str(info.get("id") or "")) or info.get("entries") is not None:
+        console.print("[red]Укажите ссылку на одно видео YouTube.[/]")
+        raise typer.Exit(2)
+    return info
+
+
+def youtube_key(url: str) -> str | None:
+    url = url.strip()
+    parsed = urlsplit(url if "://" in url else f"https://{url}")
+    parts = parsed.path.strip("/").split("/")
+    video_id = ""
+    if parsed.hostname == "youtu.be" and len(parts) == 1:
+        video_id = parts[0]
+    elif parsed.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}:
+        if parts == ["watch"]:
+            video_id = parse_qs(parsed.query).get("v", [""])[0]
+        elif len(parts) == 2 and parts[0] in {"shorts", "live", "embed", "v"}:
+            video_id = parts[1]
+    return f"youtube:{video_id}" if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else None
+
+
+def upload_youtube(url: str, opts: dict[str, Any]) -> str:
+    with tempfile.TemporaryDirectory(prefix="aai_yt_") as tmp_name:
+        with console.status("Скачиваю звук…"):
+            try:
+                audio = download_audio(url, opts, Path(tmp_name))
+            except Exception as exc:
+                raise RuntimeError(f"Не удалось скачать звук: {scrub(exc)}. "
+                                   "Повторите позже или передайте скачанный файл вручную.") from exc
+        return upload_with_retries(audio)
+
+
+def run_youtube(url: str, output_dir: Path | None, language: str, speakers: bool,
+                terms: str | None, force: bool, yes: bool, dry_run: bool = False) -> None:
+    out_dir = resolve_out(output_dir)
+    store = StateStore(out_dir)
+    opts = youtube_options()
+    key = youtube_key(url)
+    info: dict[str, Any] = {}
+    try:
+        existing = store.read().get(key) if key else None
+    except (OSError, sqlite3.Error) as exc:
+        console.print(f"[red]Не удалось прочитать состояние результатов:[/] {err(exc)}")
+        raise typer.Exit(1) from exc
+    if existing:
+        target = Path(existing.target)
+        source = Source(existing.source, target.stem, target, ())
+        if work_for(source, existing, out_dir, force).action == "new":
+            info = youtube_info(url, opts)
+    else:
+        info = youtube_info(url, opts)
+        title = info.get("title") or "youtube"
+        target = Path(f"{safe_name(title)}.txt")
+        source = Source(f"youtube:{info['id']}", title, target, (target,))
+
     if info.get("is_live"):
         console.print("[red]Идущие сейчас эфиры не поддерживаются.[/]")
         raise typer.Exit(2)
 
-    title = info.get("title") or "youtube"
     seconds = float(info.get("duration") or 0)
-    console.print(f"[bold]{escape(title)}[/] — {int(seconds) // 60} мин.")
-
-    out_dir = resolve_out(output_dir)
-    if out_dir.exists() and not out_dir.is_dir():
-        console.print(f"[red]{escape(str(out_dir))} — это файл, а нужен каталог для результатов.[/]")
-        raise typer.Exit(2)
-    out_path = out_dir / f"{safe_name(title)}.txt"
+    if seconds:
+        console.print(f"[bold]{escape(source.label)}[/] — {int(seconds) // 60} мин.")
+    (item,) = prepare_work([source], [source], store, out_dir, force, dry_run)
+    rate = price_per_hour(speakers, bool(terms))
     if dry_run:
-        state = "готово, пропущу" if out_path.exists() and not force else "будет создано"
-        console.print("[bold]Проверка без оплаты[/]: ничего не скачивается и не отправляется.")
-        console.print(f"  {escape(title)} → {escape(out_path.name)} [{state}]")
-        if seconds:
+        print_plan([item], rate)
+        if item.action == "new" and seconds:
             console.print(f"Цена: {fmt_cost(seconds, speakers, terms)}")
-        raise typer.Exit(0)
-
-    key = get_api_key()
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        console.print(f"[red]Не удалось создать папку результатов {escape(str(out_dir))}:[/] {err(exc)}")
-        raise typer.Exit(2) from exc
-    use_log_dir(out_dir)
-
-    if out_path.exists() and not force:
+        raise typer.Exit(int(item.action == "blocked"))
+    if item.action == "blocked":
+        console.print(f"[yellow]{escape(source.label)}:[/] {escape(item.message)}")
+        raise typer.Exit(1)
+    entry = item.entry
+    assert entry is not None
+    out_path = out_dir / entry.target
+    if item.action == "skip":
         console.print(f"Уже готово: {escape(str(out_path))}. Для повторной обработки --force.")
         raise typer.Exit(0)
-    if seconds:
-        console.print(f"Цена: {fmt_cost(seconds, speakers, terms)}")
 
-    transcriber, config = make_transcriber(key, speakers, language, terms)
-    rate = price_per_hour(speakers, terms)
-    with tempfile.TemporaryDirectory(prefix="aai_yt_") as tmp_name:
-        tmp = Path(tmp_name)
-        with console.status("Скачиваю звук…"):
-            try:
-                audio = download_audio(info.get("webpage_url") or url, opts, tmp)
-            except Exception as exc:
-                log(f"ERROR\tyoutube={url}\terror={scrub(exc)}")
-                console.print(f"[red]Не удалось скачать звук:[/] {err(exc)}")
-                console.print("  Это сетевая ошибка или ограничение YouTube. Повторите позже или скачайте файл "
-                              "вручную и передайте его путь.")
-                raise typer.Exit(1) from exc
-        try:
-            total = transcribe_one(transcriber, config, audio, out_path, speakers, rate)
-        except typer.Exit:
-            raise
-        except Exception as exc:
-            log(f"ERROR\tyoutube={url}\terror={scrub(exc)}")
-            console.print(f"[red]Ошибка:[/] {err(exc)}")
-            raise typer.Exit(1) from exc
-    console.print(f"[green]Готово:[/] {escape(str(out_path))}\n  Потрачено: {fmt_cost(total, speakers, terms)}")
+    use_log_dir(out_dir)
+    resume = item.action == "resume"
+    if seconds and not resume:
+        console.print(f"Цена: {fmt_cost(seconds, speakers, terms)}")
+    transcriber, config = make_transcriber(get_api_key(), speakers, language, terms)
+    try:
+        total = transcribe_one(transcriber, config, store, entry, out_path, source.label,
+                               lambda: upload_youtube(info.get("webpage_url") or url, opts),
+                               speakers, rate, resume=resume)
+    except KeyboardInterrupt:
+        log(f"STOPPED\tyoutube={url}")
+        console.print("[yellow]Остановлено. Готовые тексты сохранены.[/]")
+        raise typer.Exit(130) from None
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        log(f"ERROR\tyoutube={url}\terror={scrub(exc)}")
+        console.print(f"[red]Ошибка:[/] {err(exc)}")
+        raise typer.Exit(1) from exc
+    print_result(out_path, total, entry, resume, speakers, terms)
 
 
 # ---------- общие опции ----------
@@ -700,6 +899,41 @@ def youtube(
 
 
 @app.command()
+def recover(
+    source: str = typer.Argument(..., help="Один локальный файл или ссылка YouTube"),
+    output_dir: Path | None = OutputOpt,
+    job_id: str | None = typer.Option(None, "--job-id", help="ID уже созданного задания AssemblyAI"),
+    retry_uncertain: bool = typer.Option(False, "--retry-uncertain",
+                                        help="Разрешить новую отправку после проверки в AssemblyAI"),
+) -> None:
+    """Разрешить неизвестный исход отправки для одного источника."""
+    if bool(job_id) == retry_uncertain or (job_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", job_id)):
+        console.print("[red]Укажите либо корректный --job-id, либо --retry-uncertain.[/]")
+        raise typer.Exit(2)
+    if looks_like_url(source):
+        source_id = youtube_key(source)
+        if not source_id:
+            info = youtube_info(source, youtube_options())
+            source_id = f"youtube:{info['id']}"
+    else:
+        media = Path(source)
+        if media.is_dir() or media.suffix.lower() not in SUPPORTED:
+            console.print("[red]Укажите путь к одному аудио- или видеофайлу.[/]")
+            raise typer.Exit(2)
+        source_id = local_key(media)
+    store = StateStore(resolve_out(output_dir))
+    try:
+        store.recover(source_id, job_id)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        console.print(f"[red]Не удалось обновить задание:[/] {err(exc)}")
+        raise typer.Exit(1) from exc
+    if job_id:
+        console.print(f"Привязано задание {job_id}. Повторите исходную команду с тем же каталогом результатов.")
+    else:
+        console.print("Новая платная отправка разрешена при следующем обычном запуске.")
+
+
+@app.command()
 def key() -> None:
     """Проверить API-ключ (бесплатный запрос списка транскрипций)."""
     import assemblyai as aai
@@ -718,7 +952,7 @@ def prepare_argv(argv: list[str]) -> list[str]:
     """`transcrib <ссылка|путь>` без подкоманды: подставляем run."""
     if len(argv) < 2:
         return argv
-    if any(arg in _COMMANDS for arg in argv[1:]):
+    if argv[1] in _COMMANDS:
         return argv
     if argv[1] in ("--help", "-h"):
         return argv
